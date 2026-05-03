@@ -4,7 +4,6 @@
 #include <Adafruit_SSD1306.h>
 #include <Adafruit_MLX90614.h>
 #include <Adafruit_NeoPixel.h>
-#include <Adafruit_VL53L0X.h>
 #include <DHT.h>
 #include <DFRobotDFPlayerMini.h>
 
@@ -18,7 +17,7 @@
 // ======================================================
 // PIN CONFIG
 // ======================================================
-#define PIN_I2C_SDA       4
+#define PIN_I2C_SDA       4      // OLED + MLX90614
 #define PIN_I2C_SCL       5
 #define PIN_DHT           6
 #define PIN_TOUCH         3
@@ -26,12 +25,15 @@
 #define PIN_DF_TX         0      // ESP32 -> DFPlayer RX
 #define PIN_DF_RX         1      // ESP32 <- DFPlayer TX
 
+#define PIN_HCSR04_TRIG   18     // HC-SR04 TRIG
+#define PIN_HCSR04_ECHO   19     // HC-SR04 ECHO phai qua cau phan ap
+
 // ======================================================
 // DEVICE CONFIG
 // ======================================================
 #define SCREEN_WIDTH      128
-#define SCREEN_HEIGHT      64
-#define OLED_ADDR        0x3C
+#define SCREEN_HEIGHT     64
+#define OLED_ADDR         0x3C
 
 #define DHTTYPE DHT22
 #define NUM_PIXELS 8
@@ -41,7 +43,7 @@ const float BODY_TEMP_OFFSET     = 5.0f;
 const float MIN_BODY_TEMP_VALID  = 20.0f;
 const float MAX_BODY_TEMP_VALID  = 50.0f;
 
-// VL53L0X zones
+// HC-SR04 zones
 const float DESK_MAX_CM          = 50.0f;    // <= 50cm: desk zone
 const float RGB_MAX_CM           = 100.0f;   // <= 100cm: RGB ON
 const uint8_t ZONE_CONFIRM_COUNT = 3;
@@ -105,7 +107,6 @@ struct AudioMessage {
 // ======================================================
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
 Adafruit_MLX90614 mlx = Adafruit_MLX90614();
-Adafruit_VL53L0X lox = Adafruit_VL53L0X();
 DHT dht(PIN_DHT, DHTTYPE);
 Adafruit_NeoPixel pixels(NUM_PIXELS, PIN_NEOPIXEL, NEO_GRB + NEO_KHZ800);
 HardwareSerial dfSerial(1);
@@ -115,11 +116,10 @@ QueueHandle_t qUI = nullptr;
 QueueHandle_t qAudio = nullptr;
 EventGroupHandle_t egSystem = nullptr;
 TimerHandle_t reminderTimer = nullptr;
-SemaphoreHandle_t mtxI2C = nullptr;
+SemaphoreHandle_t mtxI2C = nullptr;   // OLED + MLX90614 dung chung I2C
 
 bool oledReady = false;
 bool mlxReady = false;
-bool vl53Ready = false;
 bool dfReady = false;
 volatile bool gReminderExpired = false;
 
@@ -128,10 +128,11 @@ uint8_t gTouchIdleLevel = HIGH;
 uint8_t gTouchActiveLevel = LOW;
 
 // ======================================================
-// HELPER
+// I2C SCAN
 // ======================================================
 void i2cScan() {
-  Serial.println("=== I2C Scan ===");
+  Serial.println("=== I2C Scan: OLED + MLX90614 ===");
+
   for (uint8_t addr = 1; addr < 127; addr++) {
     Wire.beginTransmission(addr);
     if (Wire.endTransmission() == 0) {
@@ -140,9 +141,13 @@ void i2cScan() {
       Serial.println(addr, HEX);
     }
   }
+
   Serial.println("================");
 }
 
+// ======================================================
+// TOUCH
+// ======================================================
 void detectTouchPolarity() {
   int highCount = 0;
   int lowCount = 0;
@@ -165,49 +170,87 @@ void detectTouchPolarity() {
   Serial.println(gTouchActiveLevel == HIGH ? "HIGH" : "LOW");
 }
 
-float readDistanceCm() {
-  if (!vl53Ready || mtxI2C == nullptr) return NAN;
+void IRAM_ATTR onTouchISR() {
+  TickType_t now = xTaskGetTickCountFromISR();
 
-  VL53L0X_RangingMeasurementData_t measure;
-
-  if (xSemaphoreTake(mtxI2C, pdMS_TO_TICKS(100)) != pdTRUE) {
-    return NAN;
+  if ((now - gLastTouchIsrTick) < pdMS_TO_TICKS(80)) {
+    return;
   }
 
-  lox.rangingTest(&measure, false);
-  xSemaphoreGive(mtxI2C);
+  gLastTouchIsrTick = now;
 
-  if (measure.RangeStatus == 4) {
-    return NAN;
+  BaseType_t highTaskWoken = pdFALSE;
+  xEventGroupSetBitsFromISR(egSystem, EVT_TOUCH_EDGE, &highTaskWoken);
+
+  if (highTaskWoken) {
+    portYIELD_FROM_ISR();
   }
+}
 
-  float distanceCm = measure.RangeMilliMeter / 10.0f;
-  if (distanceCm < 2.0f || distanceCm > 200.0f) {
-    return NAN;
-  }
+// ======================================================
+// HC-SR04 READ
+// ======================================================
+float readDistanceCmRaw() {
+  digitalWrite(PIN_HCSR04_TRIG, LOW);
+  delayMicroseconds(3);
 
+  digitalWrite(PIN_HCSR04_TRIG, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(PIN_HCSR04_TRIG, LOW);
+
+  unsigned long duration = pulseIn(PIN_HCSR04_ECHO, HIGH, 30000UL);
+  if (duration == 0) return NAN;
+
+  float distanceCm = duration * 0.0343f / 2.0f;
   return distanceCm;
 }
 
+float readDistanceCm() {
+  float sum = 0.0f;
+  int count = 0;
+
+  for (int i = 0; i < 3; i++) {
+    float d = readDistanceCmRaw();
+
+    if (!isnan(d) && d >= 2.0f && d <= 400.0f) {
+      sum += d;
+      count++;
+    }
+
+    delayMicroseconds(200);
+  }
+
+  if (count == 0) return NAN;
+  return sum / count;
+}
+
+// ======================================================
+// QUEUE HELPERS
+// ======================================================
 void pushAudioPlay(uint8_t track) {
   if (!qAudio) return;
+
   AudioMessage msg = {};
   msg.cmd = AUDIO_PLAY_EXCLUSIVE;
   msg.track = track;
+
   xQueueSend(qAudio, &msg, 0);
 }
 
 void pushAudioStop() {
   if (!qAudio) return;
+
   AudioMessage msg = {};
   msg.cmd = AUDIO_STOP;
   msg.track = 0;
+
   xQueueSend(qAudio, &msg, 0);
 }
 
 void pushUiSensor(bool presence, bool dhtValid, float roomTemp, float humidity,
                   float distanceCm, bool inDeskZone, bool inRgbZone) {
   if (!qUI) return;
+
   UiMessage msg = {};
   msg.type = UI_SENSOR;
   msg.presence = presence;
@@ -217,31 +260,41 @@ void pushUiSensor(bool presence, bool dhtValid, float roomTemp, float humidity,
   msg.distanceCm = distanceCm;
   msg.inDeskZone = inDeskZone;
   msg.inRgbZone = inRgbZone;
+
   xQueueSend(qUI, &msg, 0);
 }
 
 void pushUiHealth(float bodyTemp, bool fever, bool mlxValid) {
   if (!qUI) return;
+
   UiMessage msg = {};
   msg.type = UI_HEALTH;
   msg.bodyTemp = bodyTemp;
   msg.fever = fever;
   msg.mlxValid = mlxValid;
+
   xQueueSend(qUI, &msg, 0);
 }
 
 void pushUiReminder() {
   if (!qUI) return;
+
   UiMessage msg = {};
   msg.type = UI_REMINDER;
+
   xQueueSend(qUI, &msg, 0);
 }
 
+// ======================================================
+// LED
+// ======================================================
 void setAllPixels(uint8_t r, uint8_t g, uint8_t b, uint8_t brightness = 255) {
   pixels.setBrightness(brightness);
+
   for (int i = 0; i < NUM_PIXELS; i++) {
     pixels.setPixelColor(i, pixels.Color(r, g, b));
   }
+
   pixels.show();
 }
 
@@ -249,6 +302,7 @@ void clearPixels() {
   for (int i = 0; i < NUM_PIXELS; i++) {
     pixels.setPixelColor(i, 0);
   }
+
   pixels.show();
 }
 
@@ -265,7 +319,7 @@ void updateLedState(bool inRgbZone, bool inDeskZone, bool fever, bool reminder, 
   if (fever) {
     bool on = ((now / 250) % 2) == 0;
     if (on) setAllPixels(100, 0, 0);
-    else    clearPixels();
+    else clearPixels();
     return;
   }
 
@@ -273,6 +327,7 @@ void updateLedState(bool inRgbZone, bool inDeskZone, bool fever, bool reminder, 
     for (int i = 0; i < NUM_PIXELS; i++) {
       pixels.setPixelColor(i, 0);
     }
+
     int pos = (now / 150) % NUM_PIXELS;
     pixels.setPixelColor(pos, pixels.Color(120, 40, 0));
     pixels.show();
@@ -287,6 +342,9 @@ void updateLedState(bool inRgbZone, bool inDeskZone, bool fever, bool reminder, 
   setAllPixels(0, 0, 80);
 }
 
+// ======================================================
+// OLED DRAW
+// ======================================================
 void drawSleepingFace(float distanceCm) {
   display.clearDisplay();
   display.setTextColor(SSD1306_WHITE);
@@ -301,12 +359,13 @@ void drawSleepingFace(float distanceCm) {
   display.drawLine(59, 37, 69, 37, SSD1306_WHITE);
 
   uint8_t frame = (millis() / 500) % 3;
+
   display.drawChar(90, 12, 'Z', SSD1306_WHITE, SSD1306_BLACK, 1);
-  if (frame >= 1) display.drawChar(98, 6,  'Z', SSD1306_WHITE, SSD1306_BLACK, 1);
+  if (frame >= 1) display.drawChar(98, 6, 'Z', SSD1306_WHITE, SSD1306_BLACK, 1);
   if (frame >= 2) display.drawChar(106, 0, 'Z', SSD1306_WHITE, SSD1306_BLACK, 1);
 
   display.setCursor(0, 50);
-  display.print("VL53: ");
+  display.print("HC: ");
   if (isnan(distanceCm)) display.print("--");
   else display.print(distanceCm, 1);
   display.print("cm");
@@ -324,7 +383,7 @@ void drawMainScreen(bool dhtValid, bool mlxValid, bool fever, bool reminder,
   display.println("SMART DESKTOP ASST");
 
   display.setCursor(0, 10);
-  display.print("VL53: ");
+  display.print("HC: ");
   if (isnan(distanceCm)) display.print("--");
   else display.print(distanceCm, 1);
   display.println(" cm");
@@ -368,12 +427,17 @@ void drawMainScreen(bool dhtValid, bool mlxValid, bool fever, bool reminder,
   } else if (timerActive) {
     int m = remainSec / 60;
     int s = remainSec % 60;
+
     display.print("Sitting: ");
+
     if (m < 10) display.print("0");
     display.print(m);
+
     display.print(":");
+
     if (s < 10) display.print("0");
     display.print(s);
+
     display.print("s");
   } else {
     display.print("Touch to check temp");
@@ -389,29 +453,12 @@ void onReminderTimer(TimerHandle_t xTimer) {
   if (egSystem == nullptr) return;
 
   EventBits_t bits = xEventGroupGetBits(egSystem);
+
   if (bits & EVT_PRESENCE) {
     gReminderExpired = true;
     xEventGroupSetBits(egSystem, EVT_REMINDER);
     pushUiReminder();
     pushAudioPlay(TRACK_REMINDER);
-  }
-}
-
-// ======================================================
-// ISR
-// ======================================================
-void IRAM_ATTR onTouchISR() {
-  TickType_t now = xTaskGetTickCountFromISR();
-
-  if ((now - gLastTouchIsrTick) < pdMS_TO_TICKS(80)) {
-    return;
-  }
-  gLastTouchIsrTick = now;
-
-  BaseType_t highTaskWoken = pdFALSE;
-  xEventGroupSetBitsFromISR(egSystem, EVT_TOUCH_EDGE, &highTaskWoken);
-  if (highTaskWoken) {
-    portYIELD_FROM_ISR();
   }
 }
 
@@ -425,9 +472,9 @@ void Task_Sensors(void *pvParameters) {
   bool deskStable = false;
 
   uint8_t awakeHighCount = 0;
-  uint8_t awakeLowCount  = 0;
-  uint8_t deskHighCount  = 0;
-  uint8_t deskLowCount   = 0;
+  uint8_t awakeLowCount = 0;
+  uint8_t deskHighCount = 0;
+  uint8_t deskLowCount = 0;
 
   float cachedRoomTemp = NAN;
   float cachedHumidity = NAN;
@@ -445,7 +492,7 @@ void Task_Sensors(void *pvParameters) {
     cachedDistance = readDistanceCm();
 
     bool rawAwakeZone = !isnan(cachedDistance) && cachedDistance <= RGB_MAX_CM;
-    bool rawDeskZone  = !isnan(cachedDistance) && cachedDistance <= DESK_MAX_CM;
+    bool rawDeskZone = !isnan(cachedDistance) && cachedDistance <= DESK_MAX_CM;
 
     if (rawAwakeZone) {
       if (awakeHighCount < 255) awakeHighCount++;
@@ -464,7 +511,7 @@ void Task_Sensors(void *pvParameters) {
     }
 
     bool newAwakeStable = awakeStable;
-    bool newDeskStable  = deskStable;
+    bool newDeskStable = deskStable;
 
     if (!awakeStable && awakeHighCount >= ZONE_CONFIRM_COUNT) {
       newAwakeStable = true;
@@ -483,12 +530,16 @@ void Task_Sensors(void *pvParameters) {
 
       if (awakeStable) {
         xEventGroupSetBits(egSystem, EVT_PRESENCE);
-        Serial.println("[VL53] Entered RGB zone");
+        Serial.println("[HC] Entered RGB zone");
       } else {
         xEventGroupClearBits(egSystem, EVT_PRESENCE | EVT_REMINDER | EVT_FEVER);
-        if (reminderTimer != nullptr) xTimerStop(reminderTimer, 0);
+
+        if (reminderTimer != nullptr) {
+          xTimerStop(reminderTimer, 0);
+        }
+
         gReminderExpired = false;
-        Serial.println("[VL53] Left RGB zone");
+        Serial.println("[HC] Left RGB zone");
       }
     }
 
@@ -507,14 +558,18 @@ void Task_Sensors(void *pvParameters) {
         }
 
         pushAudioPlay(TRACK_WELCOME);
-        Serial.println("[VL53] Entered desk zone -> Welcome");
+        Serial.println("[HC] Entered desk zone -> Welcome");
       } else {
         xEventGroupClearBits(egSystem, EVT_REMINDER);
-        if (reminderTimer != nullptr) xTimerStop(reminderTimer, 0);
+
+        if (reminderTimer != nullptr) {
+          xTimerStop(reminderTimer, 0);
+        }
+
         gReminderExpired = false;
 
         pushAudioPlay(TRACK_SLEEP);
-        Serial.println("[VL53] Left desk zone -> Sleep music");
+        Serial.println("[HC] Left desk zone -> Sleep music");
       }
     }
 
@@ -527,22 +582,33 @@ void Task_Sensors(void *pvParameters) {
         cachedHumidity = h;
         dhtValid = true;
       }
+
       lastDhtReadMs = nowMs;
     }
 
     if (nowMs - lastDebugMs >= 1000) {
-      Serial.print("[VL53] distance=");
+      Serial.print("[HC] distance=");
       if (isnan(cachedDistance)) Serial.print("NaN");
       else Serial.print(cachedDistance, 1);
+
       Serial.print(" cm | awake=");
       Serial.print(awakeStable ? "YES" : "NO");
+
       Serial.print(" | desk=");
       Serial.println(deskStable ? "YES" : "NO");
+
       lastDebugMs = nowMs;
     }
 
-    pushUiSensor(awakeStable, dhtValid, cachedRoomTemp, cachedHumidity,
-                 cachedDistance, deskStable, awakeStable);
+    pushUiSensor(
+      awakeStable,
+      dhtValid,
+      cachedRoomTemp,
+      cachedHumidity,
+      cachedDistance,
+      deskStable,
+      awakeStable
+    );
 
     vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(120));
   }
@@ -568,9 +634,11 @@ void Task_HealthCheck(void *pvParameters) {
     vTaskDelay(pdMS_TO_TICKS(20));
 
     TickType_t now = xTaskGetTickCount();
+
     if ((now - lastHandled) < pdMS_TO_TICKS(800)) {
       continue;
     }
+
     lastHandled = now;
 
     if (!mlxReady) {
@@ -586,6 +654,7 @@ void Task_HealthCheck(void *pvParameters) {
       if (xSemaphoreTake(mtxI2C, pdMS_TO_TICKS(200)) == pdTRUE) {
         float obj = mlx.readObjectTempC();
         float amb = mlx.readAmbientTempC();
+
         xSemaphoreGive(mtxI2C);
 
         Serial.print("[MLX] Obj=");
@@ -594,13 +663,14 @@ void Task_HealthCheck(void *pvParameters) {
         Serial.println(amb, 2);
 
         bool saneAmbient = !isnan(amb) && amb > -40.0f && amb < 85.0f;
-        bool saneObject  = !isnan(obj) && obj > MIN_BODY_TEMP_VALID && obj < MAX_BODY_TEMP_VALID;
+        bool saneObject = !isnan(obj) && obj > MIN_BODY_TEMP_VALID && obj < MAX_BODY_TEMP_VALID;
 
         if (saneAmbient && saneObject) {
           sum += obj;
           validCount++;
         }
       }
+
       vTaskDelay(pdMS_TO_TICKS(60));
     }
 
@@ -617,8 +687,11 @@ void Task_HealthCheck(void *pvParameters) {
     float bodyTemp = (sum / validCount) + BODY_TEMP_OFFSET;
     bool fever = (bodyTemp > FEVER_THRESHOLD);
 
-    if (fever) xEventGroupSetBits(egSystem, EVT_FEVER);
-    else       xEventGroupClearBits(egSystem, EVT_FEVER);
+    if (fever) {
+      xEventGroupSetBits(egSystem, EVT_FEVER);
+    } else {
+      xEventGroupClearBits(egSystem, EVT_FEVER);
+    }
 
     pushUiHealth(bodyTemp, fever, true);
     pushAudioPlay(fever ? TRACK_FEVER : TRACK_TEMP_OK);
@@ -653,6 +726,7 @@ void Task_UI(void *pvParameters) {
 
   for (;;) {
     UiMessage msg;
+
     if (xQueueReceive(qUI, &msg, pdMS_TO_TICKS(100)) == pdTRUE) {
       switch (msg.type) {
         case UI_SENSOR:
@@ -669,6 +743,7 @@ void Task_UI(void *pvParameters) {
           bodyTemp = msg.bodyTemp;
           fever = msg.fever;
           mlxValid = msg.mlxValid;
+
           if (mlxValid && !isnan(bodyTemp)) {
             normalTempMeasured = !fever;
           }
@@ -680,8 +755,9 @@ void Task_UI(void *pvParameters) {
     }
 
     EventBits_t bits = xEventGroupGetBits(egSystem);
+
     presence = (bits & EVT_PRESENCE) != 0;
-    fever    = (bits & EVT_FEVER) != 0;
+    fever = (bits & EVT_FEVER) != 0;
     reminder = (bits & EVT_REMINDER) != 0;
 
     if (!inDeskZone && !fever) {
@@ -698,6 +774,7 @@ void Task_UI(void *pvParameters) {
     if (millis() - lastRenderMs < 200) {
       continue;
     }
+
     lastRenderMs = millis();
 
     if (xSemaphoreTake(mtxI2C, pdMS_TO_TICKS(100)) == pdTRUE) {
@@ -710,6 +787,7 @@ void Task_UI(void *pvParameters) {
 
         if (reminderTimer != nullptr && xTimerIsTimerActive(reminderTimer) != pdFALSE) {
           timerActive = true;
+
           TickType_t expiry = xTimerGetExpiryTime(reminderTimer);
           TickType_t now = xTaskGetTickCount();
 
@@ -720,11 +798,23 @@ void Task_UI(void *pvParameters) {
           }
         }
 
-        drawMainScreen(dhtValid, mlxValid, fever, reminder,
-                       roomTemp, humidity, bodyTemp, distanceCm,
-                       inDeskZone, inRgbZone,
-                       timerActive, timerExpired, remainSec);
+        drawMainScreen(
+          dhtValid,
+          mlxValid,
+          fever,
+          reminder,
+          roomTemp,
+          humidity,
+          bodyTemp,
+          distanceCm,
+          inDeskZone,
+          inRgbZone,
+          timerActive,
+          timerExpired,
+          remainSec
+        );
       }
+
       display.display();
       xSemaphoreGive(mtxI2C);
     }
@@ -739,6 +829,7 @@ void Task_Audio(void *pvParameters) {
 
   for (;;) {
     AudioMessage msg;
+
     if (xQueueReceive(qAudio, &msg, portMAX_DELAY) == pdTRUE) {
       if (dfReady) {
         switch (msg.cmd) {
@@ -771,10 +862,12 @@ void setup() {
   Serial.begin(115200);
   delay(300);
 
-  // Dung INPUT_PULLUP de tranh chan TOUCH bi floating gay ngat lien tuc.
-  // Neu module touch cua ban da co mach keo len/keo xuong rieng thi van dung duoc.
   pinMode(PIN_TOUCH, INPUT_PULLUP);
   pinMode(PIN_DHT, INPUT);
+
+  pinMode(PIN_HCSR04_TRIG, OUTPUT);
+  digitalWrite(PIN_HCSR04_TRIG, LOW);
+  pinMode(PIN_HCSR04_ECHO, INPUT);
 
   Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
   Wire.setClock(100000);
@@ -786,6 +879,7 @@ void setup() {
 
   if (qUI == nullptr || qAudio == nullptr || egSystem == nullptr || mtxI2C == nullptr) {
     Serial.println("[Init] FreeRTOS object create failed");
+
     while (true) {
       delay(1000);
     }
@@ -811,6 +905,7 @@ void setup() {
     display.setCursor(0, 0);
     display.println("Booting SSD1306...");
     display.display();
+    Serial.println("[Init] SSD1306 OK");
   } else {
     Serial.println("[Init] SSD1306 failed");
   }
@@ -826,26 +921,17 @@ void setup() {
     Serial.println("[Init] MLX90614 failed");
   }
 
-  if (xSemaphoreTake(mtxI2C, pdMS_TO_TICKS(500)) == pdTRUE) {
-    vl53Ready = lox.begin();
-    xSemaphoreGive(mtxI2C);
-  }
-
-  if (vl53Ready) {
-    Serial.println("[Init] VL53L0X OK");
-  } else {
-    Serial.println("[Init] VL53L0X failed");
-  }
-
   dfSerial.begin(9600, SERIAL_8N1, PIN_DF_RX, PIN_DF_TX);
   delay(1200);
 
   dfReady = false;
+
   for (int i = 0; i < 5; i++) {
     if (dfPlayer.begin(dfSerial)) {
       dfReady = true;
       break;
     }
+
     delay(500);
   }
 
@@ -870,7 +956,6 @@ void setup() {
     Serial.println("[Init] Reminder timer create failed");
   }
 
-  // Chi bat ngat theo canh kich hoat, khong dung CHANGE de tranh nhieu.
   int touchInterruptMode = (gTouchActiveLevel == HIGH) ? RISING : FALLING;
   attachInterrupt(digitalPinToInterrupt(PIN_TOUCH), onTouchISR, touchInterruptMode);
 
